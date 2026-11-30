@@ -4,3 +4,7 @@ compatibility_date = "2025-03-01"
 
 [triggers]
 crons = ["*/15 * * * *"]
+
+[[kv_namespaces]]
+binding = "PROXIES"
+id = "a25b6f69b1564529929c4f10ace7cd82"
