@@ -1,0 +1,6 @@
+name = "socks5-hunter"
+main = "worker.js"
+compatibility_date = "2025-03-01"
+
+[triggers]
+crons = ["*/15 * * * *"]
