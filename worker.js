@@ -16,7 +16,8 @@
 //  - بایندینگ KV با نام دقیق: PROXIES
 //  - متغیرها و سکرت‌ها (Settings → Variables and Secrets):
 //      BOT_TOKEN  (از نوع Secret)  توکن بات تلگرام
-//      CHAT_ID    (از نوع Text)    آی‌دی چتی که نتایج آنجا می‌رود
+//      CHAT_ID    (از نوع Text)    آی‌دی چتی که نتایج خودکار آنجا می‌رود
+//                                  (بات به دستورهای هر چتی جواب می‌دهد؛ قفل آیدی ندارد)
 //      ADMIN_KEY  (از نوع Secret)  یک رمز دلخواه برای مسیر /run
 //  - کرون (Settings → Triggers → Cron):  */15 * * * *
 // ============================================================
@@ -334,7 +335,7 @@ function formatList(list, title) {
   return lines.join('\n');
 }
 
-async function sendTelegram(env, text) {
+async function sendTelegram(env, text, chatId) {
   const chunks = [];
   let cur = '';
   for (const line of text.split('\n')) {
@@ -346,7 +347,7 @@ async function sendTelegram(env, text) {
     await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/sendMessage`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ chat_id: env.CHAT_ID, text: ch, parse_mode: 'HTML', disable_web_page_preview: true }),
+      body: JSON.stringify({ chat_id: chatId ?? env.CHAT_ID, text: ch, parse_mode: 'HTML', disable_web_page_preview: true }),
     });
   }
 }
@@ -354,7 +355,7 @@ async function sendTelegram(env, text) {
 async function handleTelegramUpdate(env, update, ctx) {
   const msg = update.message;
   if (!msg || !msg.text) return;
-  if (String(msg.chat.id) !== String(env.CHAT_ID)) return; // فقط به چت خودت جواب بده
+  const chatId = msg.chat.id; // به هر چتی که دستور بفرستد، همان‌جا جواب بده
   const text = msg.text.trim();
 
   if (text.startsWith('/start')) {
@@ -363,23 +364,23 @@ async function handleTelegramUpdate(env, update, ctx) {
       '/list — لیست فعلی سالم‌ها\n' +
       '/relays — وضعیت واسط‌های ایرانی\n' +
       '/run — اجرای فوری یک دور تست\n\n' +
-      'پروکسی‌های تازه هم به‌صورت خودکار همین‌جا فرستاده می‌شن.');
+      'پروکسی‌های تازه هم به‌صورت خودکار همین‌جا فرستاده می‌شن.', chatId);
   } else if (text.startsWith('/list')) {
     const healthy = await getJSON(env, 'healthy', []);
-    if (!healthy.length) await sendTelegram(env, 'فعلاً پروکسی سالمی توی لیست نیست؛ یه کم صبر کن یا /run بزن.');
-    else await sendTelegram(env, formatList(healthy.slice(0, 40), '📋 لیست پروکسی‌های سالم فعلی'));
+    if (!healthy.length) await sendTelegram(env, 'فعلاً پروکسی سالمی توی لیست نیست؛ یه کم صبر کن یا /run بزن.', chatId);
+    else await sendTelegram(env, formatList(healthy.slice(0, 40), '📋 لیست پروکسی‌های سالم فعلی'), chatId);
   } else if (text.startsWith('/relays')) {
     const relays = await getJSON(env, 'relays', []);
-    if (!relays.length) await sendTelegram(env, '⚠️ الان هیچ واسط ایرانی زنده‌ای نیست؛ تست‌ها موقتاً مستقیم انجام می‌شن.');
+    if (!relays.length) await sendTelegram(env, '⚠️ الان هیچ واسط ایرانی زنده‌ای نیست؛ تست‌ها موقتاً مستقیم انجام می‌شن.', chatId);
     else {
       const lines = relays.map((r, i) => `${i + 1}. <code>${r.ip}:${r.port}</code> • ${r.latency}ms`);
-      await sendTelegram(env, '🇮🇷 واسط‌های ایرانی فعال:\n\n' + lines.join('\n'));
+      await sendTelegram(env, '🇮🇷 واسط‌های ایرانی فعال:\n\n' + lines.join('\n'), chatId);
     }
   } else if (text.startsWith('/run')) {
-    await sendTelegram(env, '⏳ یه دور تست شروع شد…');
+    await sendTelegram(env, '⏳ یه دور تست شروع شد…', chatId);
     ctx.waitUntil(runCycle(env)
-      .then(s => sendTelegram(env, `✅ دور تست تموم شد.\nواسط ایرانی فعال: ${s.relays}\nتست‌شده این دور: ${s.tested}\nتازه پیدا شده: ${s.newFound}\nمجموع سالم‌ها: ${s.healthy}`))
-      .catch(() => sendTelegram(env, '❌ دور تست با خطا مواجه شد.')));
+      .then(s => sendTelegram(env, `✅ دور تست تموم شد.\nواسط ایرانی فعال: ${s.relays}\nتست‌شده این دور: ${s.tested}\nتازه پیدا شده: ${s.newFound}\nمجموع سالم‌ها: ${s.healthy}`, chatId))
+      .catch(() => sendTelegram(env, '❌ دور تست با خطا مواجه شد.', chatId)));
   }
 }
 
