@@ -64,10 +64,11 @@ async function mapLimit(items, limit, fn) {
 }
 
 async function getJSON(env, key, fallback) {
-  try {
-    const v = await env.PROXIES.get(key);
-    return v ? JSON.parse(v) : fallback;
-  } catch { return fallback; }
+  // خطای خواندن از KV نباید مثل «لیست خالی» دیده شود؛ وگرنه چرخه‌ی بعدی
+  // لیست سالم‌ها را خالی ذخیره می‌کند. خطا را بالا می‌فرستیم تا آن چرخه متوقف شود.
+  const v = await env.PROXIES.get(key);
+  if (v == null) return fallback;
+  try { return JSON.parse(v); } catch { return fallback; }
 }
 
 function flag(cc) {
@@ -261,8 +262,8 @@ async function runCycle(env) {
   const oldRelays = await getJSON(env, 'relays', []);
   const relaySet = new Map();
   for (const r of oldRelays) relaySet.set(r.ip + ':' + r.port, { ip: r.ip, port: r.port });
-  for (const c of candIr.slice(0, 6)) relaySet.set(c.ip + ':' + c.port, c);
-  const relayTests = await mapLimit([...relaySet.values()].slice(0, 8), 4, async c => {
+  for (const c of candIr.slice(0, 12)) relaySet.set(c.ip + ':' + c.port, c);
+  const relayTests = await mapLimit([...relaySet.values()].slice(0, 12), 6, async c => {
     const r = await testDirect(c.ip, c.port, 9000);
     return r.ok && r.countryCode === 'IR'
       ? { ip: c.ip, port: c.port, exitIp: r.exitIp, latency: r.latency, checkedAt: now }
@@ -275,7 +276,7 @@ async function runCycle(env) {
   // --- مرحله ۲: تست دسته‌ای کاندیدها از مسیر ایران ---
   let cursor = parseInt((await env.PROXIES.get('cursor')) || '0', 10);
   const batch = [];
-  for (let k = 0; k < candAll.length && batch.length < 20; k++) {
+  for (let k = 0; k < candAll.length && batch.length < 30; k++) {
     const c = candAll[(cursor + k) % candAll.length];
     if (!relayKeys.has(c.ip + ':' + c.port)) batch.push(c);
   }
@@ -288,7 +289,7 @@ async function runCycle(env) {
   const healthyMap = new Map(healthy.map(h => [h.ip + ':' + h.port, h]));
   const newOnes = [];
 
-  const results = await mapLimit(batch, 5, async c => {
+  const results = await mapLimit(batch, 6, async c => {
     let r, via;
     if (relays.length) {
       via = 'IR';
