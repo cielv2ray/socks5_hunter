@@ -231,7 +231,12 @@ async function fetchSource(url, out) {
         const j = JSON.parse(text);
         for (const d of j.data || []) {
           const port = parseInt(d.port, 10);
-          if (d.ip && port > 0) out.set(d.ip + ':' + port, { ip: d.ip, port });
+          if (d.ip && port > 0) {
+            const ccRaw = d.countryCode || (d.country && d.country.length === 2 ? d.country : '');
+            const item = { ip: d.ip, port };
+            if (ccRaw) item.cc = String(ccRaw).toUpperCase();
+            out.set(d.ip + ':' + port, item);
+          }
         }
         return;
       } catch { /* اگر JSON نبود، مثل متن معمولی استخراج کن */ }
@@ -249,6 +254,27 @@ async function refreshCandidates(env) {
   await env.PROXIES.put('cand_ts', String(Date.now()));
 }
 
+// ---------- امتیازدهی پروکسی (از ۱۰۰) ----------
+// سرعت تا ۵۰ + پایداری (هر بار زنده ماندن در بازبینی) تا ۳۰ + تست از ایران ۲۰ / مستقیم ۵
+function scoreOf(latency, hits, via) {
+  const lat = Math.max(0, 50 * (1 - latency / 3000));
+  const stab = Math.min(30, Math.max(1, hits || 1) * 5);
+  const v = via === 'IR' ? 20 : 5;
+  return Math.round(lat + stab + v);
+}
+
+function subnetOf(ip) { return ip.split('.').slice(0, 3).join('.'); }
+
+// تست یک کاندید با بهترین مسیر موجود (زنجیره‌ای از ایران، وگرنه مستقیم)
+async function testOne(c, relays) {
+  if (relays.length) {
+    let r = await testChained(relays[0], c.ip, c.port);
+    if (!r.ok && relays[1]) r = await testChained(relays[1], c.ip, c.port); // شانس دوم با واسط دیگر
+    return { r, via: 'IR' };
+  }
+  return { r: await testDirect(c.ip, c.port, 9000), via: 'direct' };
+}
+
 // ---------- چرخه‌ی اصلی تست ----------
 async function runCycle(env) {
   const now = Date.now();
@@ -257,6 +283,7 @@ async function runCycle(env) {
 
   const candAll = await getJSON(env, 'cand_all', []);
   const candIr = await getJSON(env, 'cand_ir', []);
+  const stats = await getJSON(env, 'stats', {}); // آمار موفقیت کشورها: { CC: {t, a} }
 
   // --- مرحله ۱: ساخت و نگهداری استخر واسط‌های ایرانی ---
   const oldRelays = await getJSON(env, 'relays', []);
@@ -273,52 +300,94 @@ async function runCycle(env) {
   await env.PROXIES.put('relays', JSON.stringify(relays));
   const relayKeys = new Set(relays.map(r => r.ip + ':' + r.port));
 
-  // --- مرحله ۲: تست دسته‌ای کاندیدها از مسیر ایران ---
-  let cursor = parseInt((await env.PROXIES.get('cursor')) || '0', 10);
-  const batch = [];
-  for (let k = 0; k < candAll.length && batch.length < 30; k++) {
-    const c = candAll[(cursor + k) % candAll.length];
-    if (!relayKeys.has(c.ip + ':' + c.port)) batch.push(c);
-  }
-  if (candAll.length) {
-    cursor = (cursor + batch.length) % candAll.length;
-    await env.PROXIES.put('cursor', String(cursor));
-  }
-
   const healthy = await getJSON(env, 'healthy', []);
   const healthyMap = new Map(healthy.map(h => [h.ip + ':' + h.port, h]));
   const newOnes = [];
 
-  const results = await mapLimit(batch, 6, async c => {
-    let r, via;
-    if (relays.length) {
-      via = 'IR';
-      r = await testChained(relays[0], c.ip, c.port);
-      if (!r.ok && relays[1]) r = await testChained(relays[1], c.ip, c.port); // شانس دوم با واسط دیگر
+  // --- مرحله ۲: بازبینی سالم‌های قبلی (پایداری + حذف فوری مرده‌ها) ---
+  const toRecheck = [...healthyMap.values()].sort((a, b) => a.checkedAt - b.checkedAt).slice(0, 10);
+  await mapLimit(toRecheck, 6, async h => {
+    const { r, via } = await testOne(h, relays);
+    const key = h.ip + ':' + h.port;
+    if (r && r.ok) {
+      const hits = (h.hits || 1) + 1;
+      healthyMap.set(key, { ...h, country: r.country, countryCode: r.countryCode, latency: r.latency, via, hits, score: scoreOf(r.latency, hits, via), checkedAt: now });
     } else {
-      via = 'direct';
-      r = await testDirect(c.ip, c.port, 9000);
+      healthyMap.delete(key); // مرده؛ فوری از لیست می‌پرد
     }
+  });
+
+  // --- مرحله ۳: انتخاب دسته — بخشی متمرکز (رنج و کشور موفق)، بقیه چرخشی ---
+  const hotSubnets = new Set([...healthyMap.values()].map(h => subnetOf(h.ip)));
+  const topCountries = new Set(
+    Object.entries(stats)
+      .filter(([, s]) => s.t >= 10)
+      .sort((a, b) => (b[1].a / b[1].t) - (a[1].a / a[1].t))
+      .slice(0, 3)
+      .map(([cc]) => cc)
+  );
+  const inBatch = new Set();
+  const batch = [];
+  const pushCand = c => {
+    const key = c.ip + ':' + c.port;
+    if (relayKeys.has(key) || healthyMap.has(key) || inBatch.has(key)) return;
+    inBatch.add(key);
+    batch.push(c);
+  };
+
+  // سهم متمرکز: تا ۱۲ تا از رنج‌های داغ یا کشورهای موفق، با نشانگر چرخشی جدا
+  const focusedPool = candAll.filter(c => hotSubnets.has(subnetOf(c.ip)) || (c.cc && topCountries.has(c.cc)));
+  let fcursor = parseInt((await env.PROXIES.get('fcursor')) || '0', 10);
+  for (let k = 0; k < focusedPool.length && batch.length < 12; k++) {
+    pushCand(focusedPool[(fcursor + k) % focusedPool.length]);
+  }
+  if (focusedPool.length) {
+    fcursor = (fcursor + batch.length) % focusedPool.length;
+    await env.PROXIES.put('fcursor', String(fcursor));
+  }
+
+  // سهم چرخشی: ادامه‌ی لیست از نشانگر اصلی تا سقف ۳۰
+  let cursor = parseInt((await env.PROXIES.get('cursor')) || '0', 10);
+  let scanned = 0;
+  for (let k = 0; k < candAll.length && batch.length < 30; k++) {
+    scanned++;
+    pushCand(candAll[(cursor + k) % candAll.length]);
+  }
+  if (candAll.length) {
+    cursor = (cursor + scanned) % candAll.length;
+    await env.PROXIES.put('cursor', String(cursor));
+  }
+
+  // --- مرحله ۴: تست دسته و ثبت آمار و امتیاز ---
+  const results = await mapLimit(batch, 6, async c => {
+    const { r, via } = await testOne(c, relays);
     return { c, r, via };
   });
 
   for (const { c, r, via } of results) {
+    if (c.cc) { const s = stats[c.cc] || (stats[c.cc] = { t: 0, a: 0 }); s.t++; if (r && r.ok) s.a++; }
     if (r && r.ok) {
+      const s = stats[r.countryCode] || (stats[r.countryCode] = { t: 0, a: 0 });
+      if (!c.cc || c.cc !== r.countryCode) { s.t++; s.a++; }
       const key = c.ip + ':' + c.port;
-      const entry = { ip: c.ip, port: c.port, country: r.country, countryCode: r.countryCode, latency: r.latency, via, checkedAt: now };
-      if (!healthyMap.has(key)) newOnes.push(entry);
+      const prev = healthyMap.get(key);
+      const hits = prev ? (prev.hits || 1) + 1 : 1;
+      const entry = { ip: c.ip, port: c.port, country: r.country, countryCode: r.countryCode, latency: r.latency, via, hits, score: scoreOf(r.latency, hits, via), firstSeen: prev?.firstSeen || now, checkedAt: now };
+      if (!prev) newOnes.push(entry);
       healthyMap.set(key, entry);
     }
   }
+  await env.PROXIES.put('stats', JSON.stringify(stats));
 
   const pruned = [...healthyMap.values()]
     .filter(h => now - h.checkedAt < HEALTHY_TTL_MS)
-    .sort((a, b) => a.latency - b.latency)
+    .sort((a, b) => (b.score || 0) - (a.score || 0) || a.latency - b.latency)
     .slice(0, MAX_HEALTHY);
   await env.PROXIES.put('healthy', JSON.stringify(pruned));
 
-  // --- مرحله ۳: ارسال تازه‌ها به تلگرام ---
+  // --- مرحله ۵: ارسال تازه‌ها به تلگرام ---
   if (newOnes.length) {
+    newOnes.sort((a, b) => (b.score || 0) - (a.score || 0));
     await sendTelegram(env, formatList(newOnes, '🟢 پروکسی‌های سالم تازه پیدا شد'));
   }
   return { relays: relays.length, tested: batch.length, newFound: newOnes.length, healthy: pruned.length };
@@ -329,10 +398,10 @@ function formatList(list, title) {
   const lines = [title + ' (' + list.length + ' تا)', ''];
   list.forEach((p, i) => {
     const via = p.via === 'IR' ? '✅ تست از ایران' : '⚪ تست مستقیم';
-    lines.push(`${i + 1}. <code>${p.ip}:${p.port}</code>`);
-    lines.push(`   ${flag(p.countryCode)} ${esc(p.country)} • ${p.latency}ms • ${via}`);
+    lines.push(`${i + 1}. <code>${p.ip}:${p.port}</code>  📲 <a href="tg://socks?server=${p.ip}&port=${p.port}">اتصال</a>`);
+    lines.push(`   ${flag(p.countryCode)} ${esc(p.country)} • ${p.latency}ms • ${via} • ⭐ ${p.score ?? '—'}`);
   });
-  lines.push('', 'SOCKS5 • برای کپی روی آی‌پی:پورت بزن');
+  lines.push('', 'SOCKS5 • روی «اتصال» بزن تا تلگرام خودش پروکسی رو فعال کنه؛ برای کپی روی آی‌پی:پورت بزن');
   return lines.join('\n');
 }
 
@@ -363,6 +432,7 @@ async function handleTelegramUpdate(env, update, ctx) {
     await sendTelegram(env,
       '🤖 شکارچی پروکسی SOCKS5\n\n' +
       '/list — لیست فعلی سالم‌ها\n' +
+      '/best — بهترین‌ها بر اساس امتیاز\n' +
       '/relays — وضعیت واسط‌های ایرانی\n' +
       '/run — اجرای فوری یک دور تست\n\n' +
       'پروکسی‌های تازه هم به‌صورت خودکار همین‌جا فرستاده می‌شن.', chatId);
@@ -370,6 +440,13 @@ async function handleTelegramUpdate(env, update, ctx) {
     const healthy = await getJSON(env, 'healthy', []);
     if (!healthy.length) await sendTelegram(env, 'فعلاً پروکسی سالمی توی لیست نیست؛ یه کم صبر کن یا /run بزن.', chatId);
     else await sendTelegram(env, formatList(healthy.slice(0, 40), '📋 لیست پروکسی‌های سالم فعلی'), chatId);
+  } else if (text.startsWith('/best')) {
+    const healthy = await getJSON(env, 'healthy', []);
+    if (!healthy.length) await sendTelegram(env, 'فعلاً پروکسی سالمی توی لیست نیست؛ یه کم صبر کن یا /run بزن.', chatId);
+    else {
+      const top = [...healthy].sort((a, b) => (b.score || 0) - (a.score || 0) || a.latency - b.latency).slice(0, 10);
+      await sendTelegram(env, formatList(top, '🏆 بهترین پروکسی‌ها بر اساس امتیاز'), chatId);
+    }
   } else if (text.startsWith('/relays')) {
     const relays = await getJSON(env, 'relays', []);
     if (!relays.length) await sendTelegram(env, '⚠️ الان هیچ واسط ایرانی زنده‌ای نیست؛ تست‌ها موقتاً مستقیم انجام می‌شن.', chatId);
