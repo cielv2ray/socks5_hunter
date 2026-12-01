@@ -30,10 +30,27 @@ const SOURCES_ALL = [
   'https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks5.txt',
   'https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks5.txt',
   'https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&proxy_format=protocolipport&format=text&protocol=socks5',
+  'https://raw.githubusercontent.com/jetkai/proxy-list/main/online-proxies/txt/proxies-socks5.txt',
+  'https://raw.githubusercontent.com/ShiftyTR/Proxy-List/master/socks5.txt',
+  'https://raw.githubusercontent.com/roosterkid/openproxylist/main/SOCKS5_RAW.txt',
+  'https://raw.githubusercontent.com/hookzof/socks5_list/master/proxy.txt',
 ];
 const SOURCES_IR = [
   'https://proxylist.geonode.com/api/proxy-list?limit=500&page=1&sort_by=lastChecked&sort_type=desc&protocols=socks5&country=IR',
   'https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&proxy_format=protocolipport&format=text&protocol=socks5&country=IR',
+];
+const SOURCES_ALL_HTTP = [
+  'https://proxylist.geonode.com/api/proxy-list?limit=500&page=1&sort_by=lastChecked&sort_type=desc&protocols=http',
+  'https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&proxy_format=protocolipport&format=text&protocol=http',
+  'https://raw.githubusercontent.com/jetkai/proxy-list/main/online-proxies/txt/proxies-http.txt',
+  'https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt',
+  'https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt',
+];
+// واسط‌های HTTP ایران (فقط برای قدم اول زنجیره؛ محصول نهایی همچنان SOCKS5 است)
+const SOURCES_IR_HTTP = [
+  'https://proxylist.geonode.com/api/proxy-list?limit=500&page=1&sort_by=lastChecked&sort_type=desc&protocols=http&country=IR',
+  'https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&proxy_format=protocolipport&format=text&protocol=http&country=IR',
+  'https://www.proxy-list.download/api/v1/get?type=http&country=IR',
 ];
 
 const TEST_HOST = 'ip-api.com'; // سرویس تشخیص آی‌پی و کشور خروجی
@@ -140,8 +157,58 @@ async function socksConnect(sock, host, port) {
   else if (atyp === 4) await sock.readExact(18);
 }
 
-async function httpGetJson(sock, host, path) {
-  const req = `GET ${path} HTTP/1.1\r\nHost: ${host}\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n`;
+// تونل HTTP CONNECT از یک پروکسی HTTP (برای واسط‌های HTTP)
+function findHeaderEnd(data) {
+  for (let i = 0; i + 3 < data.length; i++) {
+    if (data[i] === 13 && data[i + 1] === 10 && data[i + 2] === 13 && data[i + 3] === 10) return i + 4;
+  }
+  return -1;
+}
+
+async function httpConnect(sock, host, port) {
+  const req = `CONNECT ${host}:${port} HTTP/1.1\r\nHost: ${host}:${port}\r\nProxy-Connection: Keep-Alive\r\n\r\n`;
+  await sock.write(new TextEncoder().encode(req));
+  let data = new Uint8Array(0);
+  let end = -1;
+  while (end < 0) {
+    const chunk = await sock.readSome();
+    if (!chunk) throw new Error('http connect closed');
+    const nb = new Uint8Array(data.length + chunk.length);
+    nb.set(data); nb.set(chunk, data.length);
+    data = nb;
+    end = findHeaderEnd(data);
+    if (data.length > 8192 && end < 0) throw new Error('http headers too big');
+  }
+  const statusLine = new TextDecoder().decode(data.slice(0, end)).split('\r\n')[0];
+  if (!/^HTTP\/\d\.\d 200/.test(statusLine)) throw new Error('http connect failed: ' + statusLine);
+  sock.buf = data.slice(end); // بایت‌های اضافه، مال تونل‌اند
+}
+
+// تست مستقیم یک پروکسی HTTP: ورکر ← پروکسی HTTP ← سایت تست
+async function testHttpProxy(ip, port, timeoutMs = 9000) {
+  const t0 = Date.now();
+  let sock;
+  try {
+    const raw = connect({ hostname: ip, port });
+    sock = new Sock(raw);
+    await withTimeout((async () => {
+      await httpConnect(sock, TEST_HOST, 80);
+      const j = await httpGetJson(sock, TEST_HOST, TEST_PATH);
+      if (j.status !== 'success') throw new Error('ip-api failed');
+      return j;
+    })(), timeoutMs).then(j => { sock._result = j; });
+    const j = sock._result;
+    return { ok: true, country: j.country, countryCode: j.countryCode, exitIp: j.query, latency: Date.now() - t0 };
+  } catch {
+    return { ok: false };
+  } finally {
+    if (sock) sock.close();
+  }
+}
+
+async function httpGetJson(sock, host, path, viaProxy = false) {
+  const target = viaProxy ? `http://${host}${path}` : path; // از مسیر پروکسی HTTP: آدرس کامل
+  const req = `GET ${target} HTTP/1.1\r\nHost: ${host}\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n`;
   await sock.write(new TextEncoder().encode(req));
   let data = new Uint8Array(0);
   while (data.length < 16384) {
@@ -191,8 +258,12 @@ async function testChained(relay, ip, port, timeoutMs = 14000) {
     const raw = connect({ hostname: relay.ip, port: relay.port });
     sock = new Sock(raw);
     await withTimeout((async () => {
-      await socksHandshake(sock);                    // دست‌دادن با واسط ایرانی
-      await socksConnect(sock, ip, port);             // تونل تا پروکسی مقصد
+      if (relay.proto === 'http') {
+        await httpConnect(sock, ip, port);            // تونل HTTP تا پروکسی مقصد
+      } else {
+        await socksHandshake(sock);                   // دست‌دادن با واسط ایرانی
+        await socksConnect(sock, ip, port);           // تونل تا پروکسی مقصد
+      }
       await socksHandshake(sock);                     // دست‌دادن با پروکسی مقصد
       await socksConnect(sock, TEST_HOST, 80);        // تونل تا سایت تست
       const j = await httpGetJson(sock, TEST_HOST, TEST_PATH);
@@ -246,12 +317,23 @@ async function fetchSource(url, out) {
 }
 
 async function refreshCandidates(env) {
-  const all = new Map(), ir = new Map();
+  const all = new Map(), ir = new Map(), irHttp = new Map(), allHttp = new Map();
   await mapLimit(SOURCES_ALL, 4, u => fetchSource(u, all));
   await mapLimit(SOURCES_IR, 2, u => fetchSource(u, ir));
+  await mapLimit(SOURCES_IR_HTTP, 3, u => fetchSource(u, irHttp));
+  await mapLimit(SOURCES_ALL_HTTP, 4, u => fetchSource(u, allHttp));
   await env.PROXIES.put('cand_all', JSON.stringify([...all.values()].slice(0, 600)));
-  await env.PROXIES.put('cand_ir', JSON.stringify([...ir.values()].slice(0, 150)));
+  await env.PROXIES.put('cand_ir', JSON.stringify([...ir.values()].slice(0, 400)));
+  await env.PROXIES.put('cand_ir_http', JSON.stringify([...irHttp.values()].slice(0, 300)));
+  await env.PROXIES.put('cand_http', JSON.stringify([...allHttp.values()].slice(0, 400)));
   await env.PROXIES.put('cand_ts', String(Date.now()));
+}
+
+// صرفه‌جویی در سقف نوشتن KV: فقط وقتی مقدار واقعاً عوض شده بنویس
+async function putIfChanged(env, key, newValue, oldJson) {
+  const s = JSON.stringify(newValue);
+  if (oldJson !== undefined && s === oldJson) return;
+  await env.PROXIES.put(key, s);
 }
 
 // ---------- امتیازدهی پروکسی (از ۱۰۰) ----------
@@ -265,6 +347,34 @@ function scoreOf(latency, hits, via) {
 
 function subnetOf(ip) { return ip.split('.').slice(0, 3).join('.'); }
 
+// تست یک کاندید HTTP: زنجیره‌ای از مسیر واسط (درخواست با آدرس کامل)، وگرنه مستقیم
+async function testHttpCandidate(c, relays, timeoutMs = 14000) {
+  if (!relays.length) return { ...(await testHttpProxy(c.ip, c.port, 9000)), via: 'direct' };
+  const t0 = Date.now();
+  let sock;
+  try {
+    const relay = relays[0];
+    const raw = connect({ hostname: relay.ip, port: relay.port });
+    sock = new Sock(raw);
+    const j = await withTimeout((async () => {
+      if (relay.proto === 'http') {
+        await httpConnect(sock, c.ip, c.port);
+      } else {
+        await socksHandshake(sock);
+        await socksConnect(sock, c.ip, c.port);
+      }
+      const jj = await httpGetJson(sock, TEST_HOST, TEST_PATH, true);
+      if (jj.status !== 'success') throw new Error('ip-api failed');
+      return jj;
+    })(), timeoutMs);
+    return { ok: true, country: j.country, countryCode: j.countryCode, exitIp: j.query, latency: Date.now() - t0, via: 'IR' };
+  } catch {
+    return { ok: false, via: 'IR' };
+  } finally {
+    if (sock) sock.close();
+  }
+}
+
 // تست یک کاندید با بهترین مسیر موجود (زنجیره‌ای از ایران، وگرنه مستقیم)
 async function testOne(c, relays) {
   if (relays.length) {
@@ -276,7 +386,7 @@ async function testOne(c, relays) {
 }
 
 // ---------- چرخه‌ی اصلی تست ----------
-async function runCycle(env) {
+async function runCycle(env, forceHttp = false) {
   const now = Date.now();
   const ts = parseInt((await env.PROXIES.get('cand_ts')) || '0', 10);
   if (now - ts > 30 * 60 * 1000) await refreshCandidates(env);
@@ -284,20 +394,26 @@ async function runCycle(env) {
   const candAll = await getJSON(env, 'cand_all', []);
   const candIr = await getJSON(env, 'cand_ir', []);
   const stats = await getJSON(env, 'stats', {}); // آمار موفقیت کشورها: { CC: {t, a} }
+  const statsBefore = JSON.stringify(stats);
 
-  // --- مرحله ۱: ساخت و نگهداری استخر واسط‌های ایرانی ---
+  // --- مرحله ۱: ساخت و نگهداری استخر واسط‌های ایرانی (SOCKS5 و HTTP) ---
+  const candIrHttp = await getJSON(env, 'cand_ir_http', []);
   const oldRelays = await getJSON(env, 'relays', []);
   const relaySet = new Map();
-  for (const r of oldRelays) relaySet.set(r.ip + ':' + r.port, { ip: r.ip, port: r.port });
-  for (const c of candIr.slice(0, 12)) relaySet.set(c.ip + ':' + c.port, c);
-  const relayTests = await mapLimit([...relaySet.values()].slice(0, 12), 6, async c => {
-    const r = await testDirect(c.ip, c.port, 9000);
+  for (const r of oldRelays) relaySet.set(r.ip + ':' + r.port, { ip: r.ip, port: r.port, proto: r.proto || 'socks5' });
+  for (const c of candIr.slice(0, 14)) relaySet.set(c.ip + ':' + c.port, { ip: c.ip, port: c.port, proto: 'socks5' });
+  for (const c of candIrHttp.slice(0, 10)) {
+    const key = c.ip + ':' + c.port;
+    if (!relaySet.has(key)) relaySet.set(key, { ip: c.ip, port: c.port, proto: 'http' });
+  }
+  const relayTests = await mapLimit([...relaySet.values()].slice(0, 24), 6, async c => {
+    const r = c.proto === 'http' ? await testHttpProxy(c.ip, c.port, 9000) : await testDirect(c.ip, c.port, 9000);
     return r.ok && r.countryCode === 'IR'
-      ? { ip: c.ip, port: c.port, exitIp: r.exitIp, latency: r.latency, checkedAt: now }
+      ? { ip: c.ip, port: c.port, proto: c.proto, exitIp: r.exitIp, latency: r.latency, checkedAt: now }
       : null;
   });
   const relays = relayTests.filter(Boolean).sort((a, b) => a.latency - b.latency).slice(0, 5);
-  await env.PROXIES.put('relays', JSON.stringify(relays));
+  await putIfChanged(env, 'relays', relays, JSON.stringify(oldRelays));
   const relayKeys = new Set(relays.map(r => r.ip + ':' + r.port));
 
   const healthy = await getJSON(env, 'healthy', []);
@@ -377,20 +493,84 @@ async function runCycle(env) {
       healthyMap.set(key, entry);
     }
   }
-  await env.PROXIES.put('stats', JSON.stringify(stats));
+  await putIfChanged(env, 'stats', stats, statsBefore);
 
   const pruned = [...healthyMap.values()]
     .filter(h => now - h.checkedAt < HEALTHY_TTL_MS)
     .sort((a, b) => (b.score || 0) - (a.score || 0) || a.latency - b.latency)
     .slice(0, MAX_HEALTHY);
-  await env.PROXIES.put('healthy', JSON.stringify(pruned));
+  await putIfChanged(env, 'healthy', pruned, JSON.stringify(healthy));
 
   // --- مرحله ۵: ارسال تازه‌ها به تلگرام ---
   if (newOnes.length) {
     newOnes.sort((a, b) => (b.score || 0) - (a.score || 0));
     await sendTelegram(env, formatList(newOnes, '🟢 پروکسی‌های سالم تازه پیدا شد'));
   }
-  return { relays: relays.length, tested: batch.length, newFound: newOnes.length, healthy: pruned.length };
+
+  // --- مرحله ۶: شکار HTTP — یه چرخه در میون (صرفه‌جویی KV)، مگر اجرای دستی ---
+  let httpSummary = null;
+  const slot = Math.floor(now / (15 * 60 * 1000));
+  if (forceHttp || slot % 2 === 0) {
+    const candHttp = await getJSON(env, 'cand_http', []);
+    const healthyHttpOld = await getJSON(env, 'healthy_http', []);
+    const httpMap = new Map(healthyHttpOld.map(h => [h.ip + ':' + h.port, h]));
+    const httpNew = [];
+
+    const recheckH = [...httpMap.values()].sort((a, b) => a.checkedAt - b.checkedAt).slice(0, 6);
+    await mapLimit(recheckH, 6, async h => {
+      const r = await testHttpCandidate(h, relays);
+      const key = h.ip + ':' + h.port;
+      if (r && r.ok) {
+        const hits = (h.hits || 1) + 1;
+        httpMap.set(key, { ...h, country: r.country, countryCode: r.countryCode, latency: r.latency, via: r.via, hits, score: scoreOf(r.latency, hits, r.via), checkedAt: now });
+      } else {
+        httpMap.delete(key);
+      }
+    });
+
+    let hcursor = parseInt((await env.PROXIES.get('hcursor')) || '0', 10);
+    const hBatch = [];
+    const hSeen = new Set();
+    let hScanned = 0;
+    for (let k = 0; k < candHttp.length && hBatch.length < 15; k++) {
+      hScanned++;
+      const c = candHttp[(hcursor + k) % candHttp.length];
+      const key = c.ip + ':' + c.port;
+      if (relayKeys.has(key) || httpMap.has(key) || hSeen.has(key)) continue;
+      hSeen.add(key);
+      hBatch.push(c);
+    }
+    if (candHttp.length) {
+      hcursor = (hcursor + hScanned) % candHttp.length;
+      await env.PROXIES.put('hcursor', String(hcursor));
+    }
+
+    const hResults = await mapLimit(hBatch, 6, async c => ({ c, r: await testHttpCandidate(c, relays) }));
+    for (const { c, r } of hResults) {
+      if (r && r.ok) {
+        const key = c.ip + ':' + c.port;
+        const prev = httpMap.get(key);
+        const hits = prev ? (prev.hits || 1) + 1 : 1;
+        const entry = { ip: c.ip, port: c.port, country: r.country, countryCode: r.countryCode, latency: r.latency, via: r.via, hits, score: scoreOf(r.latency, hits, r.via), firstSeen: prev?.firstSeen || now, checkedAt: now };
+        if (!prev) httpNew.push(entry);
+        httpMap.set(key, entry);
+      }
+    }
+
+    const httpPruned = [...httpMap.values()]
+      .filter(h => now - h.checkedAt < HEALTHY_TTL_MS)
+      .sort((a, b) => (b.score || 0) - (a.score || 0) || a.latency - b.latency)
+      .slice(0, MAX_HEALTHY);
+    await putIfChanged(env, 'healthy_http', httpPruned, JSON.stringify(healthyHttpOld));
+
+    if (httpNew.length) {
+      httpNew.sort((a, b) => (b.score || 0) - (a.score || 0));
+      await sendTelegram(env, formatHttpList(httpNew, '🟢 پروکسی‌های HTTP سالم تازه پیدا شد'));
+    }
+    httpSummary = { tested: hBatch.length, newFound: httpNew.length, total: httpPruned.length };
+  }
+
+  return { relays: relays.length, tested: batch.length, newFound: newOnes.length, healthy: pruned.length, http: httpSummary };
 }
 
 // ---------- تلگرام ----------
@@ -402,6 +582,17 @@ function formatList(list, title) {
     lines.push(`   ${flag(p.countryCode)} ${esc(p.country)} • ${p.latency}ms • ${via} • ⭐ ${p.score ?? '—'}`);
   });
   lines.push('', 'SOCKS5 • روی «اتصال» بزن تا تلگرام خودش پروکسی رو فعال کنه؛ برای کپی روی آی‌پی:پورت بزن');
+  return lines.join('\n');
+}
+
+function formatHttpList(list, title) {
+  const lines = [title + ' (' + list.length + ' تا)', ''];
+  list.forEach((p, i) => {
+    const via = p.via === 'IR' ? '✅ تست از ایران' : '⚪ تست مستقیم';
+    lines.push(`${i + 1}. <code>${p.ip}:${p.port}</code>`);
+    lines.push(`   ${flag(p.countryCode)} ${esc(p.country)} • ${p.latency}ms • ${via} • ⭐ ${p.score ?? '—'}`);
+  });
+  lines.push('', 'HTTP • توی تنظیمات پروکسی مرورگر یا اپ واردش کن');
   return lines.join('\n');
 }
 
@@ -433,6 +624,7 @@ async function handleTelegramUpdate(env, update, ctx) {
       '🤖 شکارچی پروکسی SOCKS5\n\n' +
       '/list — لیست فعلی سالم‌ها\n' +
       '/best — بهترین‌ها بر اساس امتیاز\n' +
+      '/http — لیست پروکسی‌های HTTP سالم\n' +
       '/relays — وضعیت واسط‌های ایرانی\n' +
       '/run — اجرای فوری یک دور تست\n\n' +
       'پروکسی‌های تازه هم به‌صورت خودکار همین‌جا فرستاده می‌شن.', chatId);
@@ -447,17 +639,24 @@ async function handleTelegramUpdate(env, update, ctx) {
       const top = [...healthy].sort((a, b) => (b.score || 0) - (a.score || 0) || a.latency - b.latency).slice(0, 10);
       await sendTelegram(env, formatList(top, '🏆 بهترین پروکسی‌ها بر اساس امتیاز'), chatId);
     }
+  } else if (text.startsWith('/http')) {
+    const healthyHttp = await getJSON(env, 'healthy_http', []);
+    if (!healthyHttp.length) await sendTelegram(env, 'فعلاً پروکسی HTTP سالمی توی لیست نیست؛ یه کم صبر کن یا /run بزن.', chatId);
+    else {
+      const top = [...healthyHttp].sort((a, b) => (b.score || 0) - (a.score || 0) || a.latency - b.latency).slice(0, 40);
+      await sendTelegram(env, formatHttpList(top, '📋 لیست پروکسی‌های HTTP سالم فعلی'), chatId);
+    }
   } else if (text.startsWith('/relays')) {
     const relays = await getJSON(env, 'relays', []);
     if (!relays.length) await sendTelegram(env, '⚠️ الان هیچ واسط ایرانی زنده‌ای نیست؛ تست‌ها موقتاً مستقیم انجام می‌شن.', chatId);
     else {
-      const lines = relays.map((r, i) => `${i + 1}. <code>${r.ip}:${r.port}</code> • ${r.latency}ms`);
+      const lines = relays.map((r, i) => `${i + 1}. <code>${r.ip}:${r.port}</code> • ${r.latency}ms • ${r.proto === 'http' ? 'HTTP' : 'SOCKS5'}`);
       await sendTelegram(env, '🇮🇷 واسط‌های ایرانی فعال:\n\n' + lines.join('\n'), chatId);
     }
   } else if (text.startsWith('/run')) {
     await sendTelegram(env, '⏳ یه دور تست شروع شد…', chatId);
-    ctx.waitUntil(runCycle(env)
-      .then(s => sendTelegram(env, `✅ دور تست تموم شد.\nواسط ایرانی فعال: ${s.relays}\nتست‌شده این دور: ${s.tested}\nتازه پیدا شده: ${s.newFound}\nمجموع سالم‌ها: ${s.healthy}`, chatId))
+    ctx.waitUntil(runCycle(env, true)
+      .then(s => sendTelegram(env, `✅ دور تست تموم شد.\nواسط ایرانی فعال: ${s.relays}\nتست‌شده این دور: ${s.tested}\nتازه پیدا شده: ${s.newFound}\nمجموع سالم‌ها: ${s.healthy}` + (s.http ? `\nHTTP — تست‌شده: ${s.http.tested} • تازه: ${s.http.newFound} • مجموع: ${s.http.total}` : ''), chatId))
       .catch(() => sendTelegram(env, '❌ دور تست با خطا مواجه شد.', chatId)));
   }
 }
@@ -480,12 +679,13 @@ export default {
       if (!env.ADMIN_KEY || url.searchParams.get('key') !== env.ADMIN_KEY) {
         return new Response('forbidden', { status: 403 });
       }
-      ctx.waitUntil(runCycle(env));
+      ctx.waitUntil(runCycle(env, true));
       return new Response('test cycle started');
     }
 
     // صفحه‌ی وضعیت ساده
     const healthy = await getJSON(env, 'healthy', []);
+    const healthyHttp = await getJSON(env, 'healthy_http', []);
     const relays = await getJSON(env, 'relays', []);
     return new Response(
       `<!doctype html><meta charset="utf-8"><title>Socks5 Hunter</title>` +
@@ -493,6 +693,7 @@ export default {
       `<h1>🕵️ Socks5 Hunter</h1>` +
       `<p>واسط‌های ایرانی فعال: <b>${relays.length}</b></p>` +
       `<p>پروکسی‌های سالم فعلی: <b>${healthy.length}</b></p>` +
+      `<p>پروکسی‌های HTTP سالم فعلی: <b>${healthyHttp.length}</b></p>` +
       `<p>نتایج کامل در بات تلگرام ارسال می‌شود.</p></body>`,
       { headers: { 'content-type': 'text/html; charset=utf-8' } }
     );
